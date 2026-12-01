@@ -9,6 +9,10 @@ from .google_auth import get_credentials
 _folder_id: str | None = None  # cache: só procura/cria a pasta uma vez por execução
 
 
+def _servico():
+    return build("drive", "v3", credentials=get_credentials(), cache_discovery=False)
+
+
 def _pasta_id(service) -> str:
     """Acha (ou cria) a pasta do bot.
 
@@ -37,13 +41,18 @@ def _pasta_id(service) -> str:
     return _folder_id
 
 
-def upload_foto(conteudo: bytes, nome: str, mime: str) -> str:
-    """Envia a foto para a pasta do bot no Drive e devolve o link de visualização."""
-    service = build("drive", "v3", credentials=get_credentials(), cache_discovery=False)
+def upload_foto(conteudo: bytes, nome: str, mime: str) -> dict:
+    """Envia a foto para a pasta do bot e devolve {'id': ..., 'link': ...}."""
+    service = _servico()
     media = MediaIoBaseUpload(io.BytesIO(conteudo), mimetype=mime)
     arq = service.files().create(
         body={"name": nome, "parents": [_pasta_id(service)]},
         media_body=media,
         fields="id, webViewLink",
     ).execute()
-    return arq["webViewLink"]
+    return {"id": arq["id"], "link": arq["webViewLink"]}
+
+
+def apagar(file_id: str):
+    """Apaga uma foto que o próprio bot enviou (usado quando o registro é descartado)."""
+    _servico().files().delete(fileId=file_id).execute()

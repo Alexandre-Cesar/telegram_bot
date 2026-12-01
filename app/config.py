@@ -13,7 +13,7 @@ SUPERVISOR_USER_IDS = {int(x) for x in os.getenv("SUPERVISOR_USER_IDS", "").spli
 # Horário do fechamento automático diário (formato HH:MM, vazio desativa)
 RELATORIO_HORARIO = os.getenv("RELATORIO_HORARIO", "21:00").strip()
 
-# E-mail opcional para enviar o relatório ao supervisor (via SMTP padrão do Python)
+# E-mail opcional para enviar o relatório ao supervisor
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "").strip()
@@ -43,9 +43,16 @@ SHEET_TAB = os.getenv("SHEET_TAB", "Registros")
 if ARMAZENAMENTO == "google" and not SHEET_ID:
     raise ValueError("Defina SHEET_ID no .env para usar ARMAZENAMENTO=google")
 
-# Catálogo de placas padrão (tamanho e material pré-definidos); editável com o bot rodando
+# Catálogo de placas padrão e lista de equipe (editáveis com o bot rodando)
 CATALOGO_PATH = os.getenv("CATALOGO_PATH", "catalogo_placas.csv")
 CATALOGO_DELIMITADOR = os.getenv("CATALOGO_DELIMITADOR", ";")
+EQUIPE_PATH = os.getenv("EQUIPE_PATH", "equipe.csv")
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 MAX_FOTO_MB = int(os.getenv("MAX_FOTO_MB", "10"))
+
+RELATORIO_EMAIL_DESTINO = [
+    e.strip() for e in os.getenv("RELATORIO_EMAIL_DESTINO", "").split(",") if e.strip()
+]
+# Limite bruto de anexos por e-mail em MB (18 MB brutos ≈ 24 MB em Base64, abaixo do teto de 25 MB do Gmail/Outlook)
+SMTP_MAX_MB = int(os.getenv("SMTP_MAX_MB", "18"))

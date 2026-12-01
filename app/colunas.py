@@ -7,7 +7,8 @@ COLUNAS = [
 ]
 
 COLUNAS_RELATORIO = [
-    "enviado_em", "data_referencia", "modo_envio", "usuario", "veiculo", "ajudantes",
-    "total_servicos", "implantacoes", "substituicoes", "remocoes",
-    "outros_servicos", "total_m2", "ruas_atendidas", "ultimo_registro_incluido",
+    "enviado_em", "data_referencia", "modo_envio", "usuario", "encarregado",
+    "veiculo", "ajudantes", "total_servicos", "implantacoes", "substituicoes",
+    "remocoes", "detalhe_placas", "outros_servicos", "total_m2",
+    "detalhe_materiais_m2", "ruas_atendidas",
 ]

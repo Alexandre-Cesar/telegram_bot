@@ -6,7 +6,7 @@ AGUARDANDO_FOTO -> (foto) -> ROTULO -> FOTO_EXTRA -> [LOCAL] -> TIPO
                 -> [TAMANHO] -> [MATERIAL] -> CONFIRMA -> salva no registros.csv
 
 Fluxo de envio do relatório diário (/relatorio ou botão):
-AGUARDANDO_FOTO -> REL_VEICULO -> REL_AJUDANTES -> REL_CONFIRMA -> salva em relatorios.csv e envia
+AGUARDANDO_FOTO -> REL_ENCARREGADO -> REL_VEICULO -> REL_AJUDANTES -> REL_CONFIRMA
 """
 import math
 import uuid
@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import armazenamento, catalogo, config, extractor, relatorio, seguranca, state
+from . import armazenamento, catalogo, config, equipe, extractor, relatorio, seguranca, state
 
 TIPO_VERTICAL = "Sinal vertical (placa)"
 TIPOS = ["Sinal horizontal (chão)", TIPO_VERTICAL, "Outro"]
-ACOES_SERVICO = list(relatorio.ACOES_PLACA)  # ["Implantação", "Substituição", "Remoção"]
+ACOES_SERVICO = list(relatorio.ACOES_PLACA)
 
 CATEGORIAS = ["Endereçamento", "Sinalização de trânsito"]
 ENDERECAMENTO = CATEGORIAS[0]
@@ -31,6 +31,7 @@ DESCARTAR = "❌ Descartar"
 
 BTN_RELATORIO = "📋 Enviar relatório do dia"
 SEM_AJUDANTES = "Sem ajudantes"
+CONCLUIR_AJUDANTES = "➡️ Concluir seleção"
 ENVIAR_RELATORIO = "📤 Enviar relatório"
 CANCELAR_RELATORIO = "❌ Cancelar envio"
 
@@ -82,6 +83,53 @@ def _pergunta_material() -> Reply:
 
 def _pergunta_rotulo() -> Reply:
     return Reply("Essa foto é do antes ou do depois?", list(ROTULOS))
+
+
+def _botao_relatorio_se_tiver_servicos(uid: str) -> list[str] | None:
+    """Mostra o botão de relatório enquanto houver serviços hoje e ainda não tiver enviado."""
+    if relatorio.listar_servicos_usuario_hoje(uid) and not relatorio.ja_enviou_hoje(uid):
+        return [BTN_RELATORIO]
+    return None
+
+
+def _pergunta_encarregado(qtd: int) -> Reply:
+    lista = equipe.listar_encarregados()
+    if lista:
+        linhas = [[nome] for nome in lista]
+        return Reply(
+            f"Foram encontrados {qtd} serviço(s) registrados hoje neste aparelho.\n\n"
+            "Selecione o encarregado responsável na lista (ou digite o nome):",
+            linhas,
+        )
+    return Reply(
+        f"Foram encontrados {qtd} serviço(s) registrados hoje neste aparelho.\n\n"
+        "Qual o nome do encarregado responsável?"
+    )
+
+
+def _pergunta_ajudantes(selecionados: list[str]) -> Reply:
+    cadastrados = equipe.listar_ajudantes()
+    if not cadastrados:
+        return Reply("Quais são os ajudantes de hoje? (digite os nomes ou toque em Sem ajudantes)", [SEM_AJUDANTES])
+
+    linhas = []
+    for nome in cadastrados:
+        marcado = f"✅ {nome}" if nome in selecionados else nome
+        linhas.append([marcado])
+
+    if selecionados:
+        linhas.append([CONCLUIR_AJUDANTES])
+        resumo_sel = ", ".join(selecionados)
+        texto = (
+            f"Ajudantes selecionados: {resumo_sel}\n\n"
+            "Toque em mais nomes para adicionar/remover, digite outro nome, "
+            f"ou toque em '{CONCLUIR_AJUDANTES}':"
+        )
+    else:
+        linhas.append([SEM_AJUDANTES])
+        texto = "Selecione os ajudantes que participaram hoje (pode marcar mais de um) ou digite o nome:"
+
+    return Reply(texto, linhas)
 
 
 def _texto_local(rua, bairro, lat, lon) -> str:
@@ -226,32 +274,54 @@ def _depois_das_fotos(uid: str, data: dict) -> list[Reply]:
     return [Reply(f"📍 Local lido: {local}")] + _seguir_para_tipo(uid, data)
 
 
-# ---------- relatório diário (baseado em registros.csv e relatorios.csv) ----------
+def _ir_para_previa_relatorio(uid: str, data: dict) -> list[Reply]:
+    servicos_hoje = relatorio.listar_servicos_usuario_hoje(uid)
+    if not servicos_hoje:
+        state.reset(uid)
+        return [Reply("Nenhum serviço encontrado na data de hoje.")]
+    previa = relatorio.formatar_mensagem(
+        relatorio.consolidar(
+            servicos_hoje,
+            encarregado=data["encarregado"],
+            veiculo=data["veiculo"],
+            ajudantes=data["ajudantes"],
+            modo_envio="manual",
+        )
+    )
+    state.save(uid, "REL_CONFIRMA", data)
+    return [Reply(f"Confira o relatório antes de enviar ao supervisor:\n\n{previa}",
+                  [ENVIAR_RELATORIO, CANCELAR_RELATORIO])]
+
+
+# ---------- relatório diário ----------
 def iniciar_relatorio(user_id: int) -> list[Reply]:
     uid = str(user_id)
     s = state.get(uid)
     if s["step"] != "AGUARDANDO_FOTO":
         return [Reply("Você tem um registro em andamento. Conclua ou use /cancelar antes de gerar o relatório.")]
 
-    pendentes = relatorio.listar_pendentes_usuario(uid)
-    if not pendentes:
-        return [Reply("Você não tem serviços pendentes hoje no CSV para enviar no relatório.")]
+    servicos_hoje = relatorio.listar_servicos_usuario_hoje(uid)
+    if not servicos_hoje:
+        return [Reply("Você ainda não tem serviços registrados na data de hoje para gerar o relatório.")]
 
-    state.save(uid, "REL_VEICULO", {"qtd_servicos": len(pendentes)})
-    return [Reply(
-        f"Você tem {len(pendentes)} serviço(s) registrado(s) hoje.\n\n"
-        "Qual veículo você está utilizando? (ex: Strada ABC-1234)"
-    )]
+    state.save(uid, "REL_ENCARREGADO", {"qtd_servicos": len(servicos_hoje), "ajudantes_lista": []})
+    return [_pergunta_encarregado(len(servicos_hoje))]
 
 
 def fechar_relatorios_automaticos() -> list[str]:
-    """Chamado às 21h: lê o registros.csv de hoje e fecha relatórios que faltaram."""
-    por_usuario = relatorio.listar_pendentes_csv(somente_hoje=True)
+    """Chamado às 21h: envia automaticamente apenas para quem trabalhou hoje e ainda não enviou relatório."""
+    todos_hoje = relatorio.listar_servicos_do_dia()
+    ja_enviaram = relatorio.usuarios_com_relatorio_hoje()
     mensagens_supervisor = []
 
-    for uid, servicos in por_usuario.items():
+    for uid, servicos in todos_hoje.items():
+        if uid in ja_enviaram:
+            continue
+
+        nome_telegram = servicos[0].get("usuario", uid)
         resumo = relatorio.consolidar(
             servicos,
+            encarregado=f"{nome_telegram} (automático 21h)",
             veiculo="Não informado (fechamento automático 21h)",
             ajudantes="Não informado (fechamento automático 21h)",
             modo_envio="automatico_21h",
@@ -261,7 +331,7 @@ def fechar_relatorios_automaticos() -> list[str]:
             relatorio.salvar_historico_csv(resumo)
         except Exception as e:  # noqa: BLE001
             print("erro ao salvar CSV do relatório automático:", repr(e))
-            continue  # se o CSV estava travado, não marca como enviado
+            continue
         try:
             relatorio.enviar_email(resumo, texto)
         except Exception as e:  # noqa: BLE001
@@ -280,8 +350,7 @@ def cancelar(user_id: int) -> list[Reply]:
     _PENDENTES.pop(uid, None)
     _descartar_fotos(state.get(uid)["data"])
     state.reset(uid)
-    botoes = [BTN_RELATORIO] if relatorio.listar_pendentes_usuario(uid) else None
-    return [Reply("Cancelado. Envie uma nova foto quando quiser.", botoes)]
+    return [Reply("Cancelado. Envie uma nova foto quando quiser.", _botao_relatorio_se_tiver_servicos(uid))]
 
 
 def receber_foto(user_id: int, nome: str, conteudo: bytes) -> list[Reply]:
@@ -328,47 +397,82 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
     if step == "AGUARDANDO_FOTO":
         if texto == BTN_RELATORIO:
             return iniciar_relatorio(user_id)
-        botoes = [BTN_RELATORIO] if relatorio.listar_pendentes_usuario(uid) else None
-        return [Reply("Envie a foto do serviço (antes ou depois) com a localização na imagem para começar.", botoes)]
+        return [Reply(
+            "Envie a foto do serviço (antes ou depois) com a localização na imagem para começar.",
+            _botao_relatorio_se_tiver_servicos(uid),
+        )]
 
     # --- Etapas do Relatório Diário ---
+    if step == "REL_ENCARREGADO":
+        encarregado = seguranca.limpar_texto(texto, 60)
+        if not encarregado:
+            return [_pergunta_encarregado(data.get("qtd_servicos", 0))]
+        data["encarregado"] = encarregado
+        state.save(uid, "REL_VEICULO", data)
+        return [Reply(f"Encarregado: {encarregado}\nQual veículo foi utilizado hoje? (ex: Strada ABC-1234)")]
+
     if step == "REL_VEICULO":
         veiculo = seguranca.limpar_texto(texto, 80)
         if not veiculo:
             return [Reply("Digite o veículo utilizado hoje (ex: Strada ABC-1234).")]
         data["veiculo"] = veiculo
+        data["ajudantes_lista"] = []
         state.save(uid, "REL_AJUDANTES", data)
-        return [Reply("Quais são os ajudantes de hoje? (digite os nomes ou toque em Sem ajudantes)", [SEM_AJUDANTES])]
+        return [_pergunta_ajudantes([])]
 
     if step == "REL_AJUDANTES":
-        ajudantes = seguranca.limpar_texto(texto, 120)
-        if not ajudantes:
-            return [Reply("Digite os nomes dos ajudantes ou toque em Sem ajudantes.", [SEM_AJUDANTES])]
-        data["ajudantes"] = ajudantes
-        pendentes = relatorio.listar_pendentes_usuario(uid)
-        if not pendentes:
-            state.reset(uid)
-            return [Reply("Não há mais serviços pendentes para relatar.")]
-        previa = relatorio.formatar_mensagem(
-            relatorio.consolidar(pendentes, data["veiculo"], data["ajudantes"], modo_envio="manual")
-        )
-        state.save(uid, "REL_CONFIRMA", data)
-        return [Reply(f"Confira o relatório antes de enviar ao supervisor:\n\n{previa}",
-                      [ENVIAR_RELATORIO, CANCELAR_RELATORIO])]
+        selecionados: list[str] = data.setdefault("ajudantes_lista", [])
+        cadastrados = equipe.listar_ajudantes()
+
+        if texto == SEM_AJUDANTES:
+            data["ajudantes"] = SEM_AJUDANTES
+            return _ir_para_previa_relatorio(uid, data)
+
+        if texto == CONCLUIR_AJUDANTES:
+            if not selecionados:
+                return [_pergunta_ajudantes(selecionados)]
+            data["ajudantes"] = ", ".join(selecionados)
+            return _ir_para_previa_relatorio(uid, data)
+
+        if not cadastrados:
+            ajudantes_txt = seguranca.limpar_texto(texto, 120)
+            if not ajudantes_txt:
+                return [_pergunta_ajudantes([])]
+            data["ajudantes"] = ajudantes_txt
+            return _ir_para_previa_relatorio(uid, data)
+
+        nome_limpo = seguranca.limpar_texto(texto.removeprefix("✅ ").strip(), 60)
+        if not nome_limpo:
+            return [_pergunta_ajudantes(selecionados)]
+
+        if nome_limpo in selecionados:
+            selecionados.remove(nome_limpo)
+        else:
+            selecionados.append(nome_limpo)
+
+        state.save(uid, "REL_AJUDANTES", data)
+        return [_pergunta_ajudantes(selecionados)]
 
     if step == "REL_CONFIRMA":
         if texto == CANCELAR_RELATORIO:
             state.reset(uid)
-            return [Reply("Envio do relatório cancelado. Seus registros do dia continuam salvos.", [BTN_RELATORIO])]
+            return [Reply("Envio do relatório cancelado. Seus registros do dia continuam salvos.",
+                          _botao_relatorio_se_tiver_servicos(uid))]
         if texto != ENVIAR_RELATORIO:
             return [Reply("Toque em Enviar relatório ou Cancelar envio.", [ENVIAR_RELATORIO, CANCELAR_RELATORIO])]
 
-        pendentes = relatorio.listar_pendentes_usuario(uid)
-        if not pendentes:
+        servicos_hoje = relatorio.listar_servicos_usuario_hoje(uid)
+        if not servicos_hoje:
             state.reset(uid)
-            return [Reply("Nenhum serviço pendente encontrado.")]
+            return [Reply("Nenhum serviço encontrado hoje.")]
 
-        resumo = relatorio.consolidar(pendentes, data["veiculo"], data["ajudantes"], modo_envio="manual")
+        resumo = relatorio.consolidar(
+            servicos_hoje,
+            encarregado=data["encarregado"],
+            veiculo=data["veiculo"],
+            ajudantes=data["ajudantes"],
+            modo_envio="manual",
+        )
         msg_final = relatorio.formatar_mensagem(resumo)
         try:
             relatorio.salvar_historico_csv(resumo)
@@ -377,14 +481,15 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
                 "Não consegui gravar em relatorios.csv (se ele estiver aberto no Excel, feche-o e tente novamente).",
                 [ENVIAR_RELATORIO, CANCELAR_RELATORIO],
             )]
+
         aviso_email = ""
         if relatorio.email_configurado():
             try:
                 relatorio.enviar_email(resumo, msg_final)
-                aviso_email = " e por e-mail"
+                aviso_email = " (e por e-mail)"
             except Exception as e:  # noqa: BLE001
                 print("falha ao enviar e-mail do relatório:", repr(e))
-                aviso_email = " (falha no envio por e-mail, verifique o console)"
+                aviso_email = " (falha no e-mail)"
 
         state.reset(uid)
         return [Reply(
@@ -472,9 +577,9 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
                     "Não consegui gravar no arquivo. Se o CSV estiver aberto no Excel, feche-o "
                     "e toque em Confirmar de novo.", [CONFIRMAR, DESCARTAR])]
             state.reset(uid)
-            qtd = len(relatorio.listar_pendentes_usuario(uid))
+            qtd = len(relatorio.listar_servicos_usuario_hoje(uid))
             return [Reply(
-                f"✅ Registro salvo! ({qtd} serviço(s) acumulado(s) para o relatório de hoje).\n"
+                f"✅ Registro salvo! ({qtd} serviço(s) registrado(s) hoje).\n"
                 "Envie a próxima foto ou feche o relatório ao encerrar o turno.",
                 [BTN_RELATORIO],
             )]
