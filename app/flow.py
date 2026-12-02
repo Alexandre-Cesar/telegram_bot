@@ -1,14 +1,17 @@
 """Máquina de estados da conversa (não depende do Telegram).
 
 Fluxo de cadastro de serviço:
-AGUARDANDO_FOTO -> (foto) -> ROTULO -> FOTO_EXTRA -> [LOCAL] -> TIPO
-                -> [ACAO -> CATEGORIA -> [MODELO]]  (só se o sinal for vertical)
-                -> [TAMANHO] -> [MATERIAL] -> CONFIRMA -> salva no registros.csv
+AGUARDANDO_FOTO -> (foto) -> ROTULO -> FOTO_EXTRA -> ACAO_INICIAL
+                -> (IA lê 'antes' na Remoção ou 'depois' na Implantação/Substituição)
+                -> [LOCAL] -> [CATEGORIA -> [MODELO]] (se placa não reconhecida na foto)
+                -> [TIPO_OUTRO -> TAMANHO -> MATERIAL] (se Horizontal / Outro)
+                -> CONFIRMA -> salva no registros.csv
 
 Fluxo de envio do relatório diário (/relatorio ou botão):
 AGUARDANDO_FOTO -> REL_ENCARREGADO -> REL_VEICULO -> REL_AJUDANTES -> REL_CONFIRMA
 """
 import math
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,17 +19,23 @@ from zoneinfo import ZoneInfo
 
 from . import armazenamento, catalogo, config, equipe, extractor, relatorio, seguranca, state
 
+TIPO_HORIZONTAL = "Sinal horizontal (chão)"
 TIPO_VERTICAL = "Sinal vertical (placa)"
-TIPOS = ["Sinal horizontal (chão)", TIPO_VERTICAL, "Outro"]
-ACOES_SERVICO = list(relatorio.ACOES_PLACA)
+TIPO_OUTRO = "Outro"
+TIPOS_NAO_PLACA = [TIPO_HORIZONTAL, TIPO_OUTRO]
+
+ACOES_SERVICO = list(relatorio.ACOES_PLACA)  # ["Implantação", "Substituição", "Remoção"]
+OPCAO_NAO_PLACA = "Horizontal / Outro"
 
 CATEGORIAS = ["Endereçamento", "Sinalização de trânsito"]
 ENDERECAMENTO = CATEGORIAS[0]
+TRANSITO = CATEGORIAS[1]
 SERIES_PLACA = {"B": 6, "S": 5, "L": 5}
 MODELOS_PLACA = [f"{serie}{n}" for serie, ate in SERIES_PLACA.items() for n in range(1, ate + 1)]
 ROTULOS = {"Antes": "antes", "Depois": "depois"}
 PULAR = "Pular"
 CONFIRMAR = "✅ Confirmar"
+CORRIGIR_PLACA = "✏️ Corrigir placa"
 DESCARTAR = "❌ Descartar"
 
 BTN_RELATORIO = "📋 Enviar relatório do dia"
@@ -37,9 +46,10 @@ CANCELAR_RELATORIO = "❌ Cancelar envio"
 
 TZ = ZoneInfo("America/Sao_Paulo")
 _CONFIANCA = {"baixa": 0, "media": 1, "alta": 2}
-TIPO_PELA_FOTO = {"horizontal": TIPOS[0], "vertical": TIPO_VERTICAL}
+_RE_PLACA_TRANSITO = re.compile(r"^[RAIS]-\d{1,3}[A-Z]?$")
 
-_PENDENTES: dict[str, list[tuple[bytes, str]]] = {}
+# Guarda bytes das fotos em memória até extrair: {uid: {"pendente"|"antes"|"depois": (bytes, mime)}}
+_PENDENTES: dict[str, dict[str, tuple[bytes, str]]] = {}
 
 
 @dataclass
@@ -50,18 +60,20 @@ class Reply:
 
 
 # ---------- mensagens ----------
-def _pergunta_tipo() -> Reply:
-    return Reply("Qual o tipo de sinalização?", TIPOS)
-
-
-def _pergunta_acao() -> Reply:
+def _pergunta_acao_inicial() -> Reply:
+    botoes = [[a] for a in ACOES_SERVICO] + [[OPCAO_NAO_PLACA]]
     return Reply(
-        "Qual serviço foi realizado na placa?\n"
+        "Qual serviço foi realizado?\n"
         "• Implantação (antes sem placa -> depois com)\n"
         "• Substituição (antes placa antiga -> depois nova)\n"
-        "• Remoção (antes com placa -> depois sem)",
-        ACOES_SERVICO,
+        "• Remoção (antes com placa -> depois sem)\n"
+        "• Horizontal / Outro (pintura no chão ou outro serviço)",
+        botoes,
     )
+
+
+def _pergunta_tipo_nao_placa() -> Reply:
+    return Reply("É pintura horizontal no chão ou outro serviço?", TIPOS_NAO_PLACA)
 
 
 def _pergunta_categoria() -> Reply:
@@ -86,7 +98,6 @@ def _pergunta_rotulo() -> Reply:
 
 
 def _botao_relatorio_se_tiver_servicos(uid: str) -> list[str] | None:
-    """Mostra o botão de relatório enquanto houver serviços hoje e ainda não tiver enviado."""
     if relatorio.listar_servicos_usuario_hoje(uid) and not relatorio.ja_enviou_hoje(uid):
         return [BTN_RELATORIO]
     return None
@@ -151,8 +162,11 @@ def _resumo(d: dict) -> str:
     if d.get("categoria_vertical"):
         vertical = f"Categoria: {d['categoria_vertical']}"
         if d.get("modelo_placa"):
-            vertical += f" | Modelo: {d['modelo_placa']}"
+            sufixo_auto = " (lido da foto)" if d.get("placa_automatica") else ""
+            vertical += f" | Modelo: {d['modelo_placa']}{sufixo_auto}"
         vertical += "\n"
+    dizeres = f"Texto da placa: {d['texto_placa']}\n" if d.get("texto_placa") else ""
+
     padrao = d.get("do_catalogo", [])
     if d.get("tamanho_m2") is None:
         tamanho = "sem metragem (placa de formato padrão)"
@@ -167,6 +181,7 @@ def _resumo(d: dict) -> str:
         f"Tipo: {d.get('tipo_sinal')}{' (lido da foto)' if d.get('tipo_automatico') else ''}\n"
         f"{acao}"
         f"{vertical}"
+        f"{dizeres}"
         f"Rua: {d.get('rua') or '-'} | Bairro: {d.get('bairro') or '-'}\n"
         f"Tamanho: {tamanho}\n"
         f"Material: {material}\n"
@@ -175,10 +190,36 @@ def _resumo(d: dict) -> str:
 
 
 def _pergunta_confirma(d: dict) -> list[Reply]:
-    return [Reply(f"Confira o registro:\n\n{_resumo(d)}", [CONFIRMAR, DESCARTAR])]
+    if d.get("tipo_sinal") == TIPO_VERTICAL:
+        botoes = [[CONFIRMAR, CORRIGIR_PLACA], [DESCARTAR]]
+    else:
+        botoes = [CONFIRMAR, DESCARTAR]
+    return [Reply(f"Confira o registro:\n\n{_resumo(d)}", botoes)]
 
 
 # ---------- dados ----------
+def _limpar_texto_placa(valor) -> str:
+    if not isinstance(valor, str) or not valor.strip():
+        return ""
+    partes = [seguranca.limpar_texto(linha, 80) for linha in valor.splitlines()]
+    partes = [p for p in partes if p]
+    return " / ".join(partes)[:160]
+
+
+def _normalizar_codigo_placa(codigo) -> tuple[str | None, str | None]:
+    if not isinstance(codigo, str) or not codigo.strip():
+        return None, None
+    limpo = codigo.strip().upper().replace(" ", "")
+    sem_hifen = limpo.replace("-", "")
+    if sem_hifen in MODELOS_PLACA:
+        return ENDERECAMENTO, sem_hifen
+    if _RE_PLACA_TRANSITO.match(limpo):
+        return TRANSITO, limpo
+    if "TRANSITO" in limpo or "TRÂNSITO" in limpo:
+        return TRANSITO, None
+    return None, None
+
+
 def _registro_final(data: dict) -> dict:
     fotos = data.get("fotos_enviadas", {})
     reg = dict(data)
@@ -187,10 +228,12 @@ def _registro_final(data: dict) -> dict:
     reg["link_foto_antes"] = fotos.get("antes", {}).get("link", "")
     reg["link_foto_depois"] = fotos.get("depois", {}).get("link", "")
     reg["tipo_automatico"] = "sim" if data.get("tipo_automatico") else "não"
+    reg["texto_placa"] = data.get("texto_placa", "")
     return reg
 
 
-def _mesclar_local(data: dict, loc: dict):
+def _mesclar_local(data: dict, loc: dict, ler_placa: bool = True):
+    """Mescla endereço/GPS sempre, mas só extrai dados da placa da foto correta para a ação!"""
     lat = seguranca.coordenada(loc.get("latitude"), -90, 90)
     lon = seguranca.coordenada(loc.get("longitude"), -180, 180)
     if lat is None or lon is None:
@@ -201,9 +244,21 @@ def _mesclar_local(data: dict, loc: dict):
             data[campo] = valor
     if lat is not None and data.get("latitude") is None:
         data["latitude"], data["longitude"] = lat, lon
+
+    if ler_placa:
+        cat_ia, mod_ia = _normalizar_codigo_placa(loc.get("codigo_catalogo"))
+        if cat_ia and not data.get("categoria_detectada"):
+            data["categoria_detectada"] = cat_ia
+            if mod_ia:
+                data["modelo_detectado"] = mod_ia
+        texto_placa = _limpar_texto_placa(loc.get("texto_placa"))
+        if texto_placa and not data.get("texto_placa"):
+            data["texto_placa"] = texto_placa
+
     leitura = str(loc.get("orientacao") or "").strip().lower()
-    if leitura in TIPO_PELA_FOTO and not data.get("tipo_detectado"):
-        data["tipo_detectado"] = TIPO_PELA_FOTO[leitura]
+    if leitura == "horizontal" and not data.get("orientacao_foto"):
+        data["orientacao_foto"] = "horizontal"
+
     conf = loc.get("confianca") if loc.get("confianca") in _CONFIANCA else "baixa"
     atual = data.get("confianca_extracao", "baixa")
     data["confianca_extracao"] = max(atual, conf, key=_CONFIANCA.get)
@@ -220,22 +275,57 @@ def _descartar_fotos(data: dict):
             print("não consegui apagar a foto:", repr(e))
 
 
-def _ler_localizacao(uid: str, data: dict):
-    for conteudo, mime in reversed(_PENDENTES.pop(uid, [])):
-        _mesclar_local(data, extractor.extrair_localizacao(conteudo, mime))
-        if data.get("rua") or data.get("latitude") is not None:
+def _ler_fotos_conforme_acao(uid: str, data: dict):
+    """Escolhe qual foto tem a placa certa:
+    - Remoção -> lê placa em 'antes' (foto 'depois' só serve de fallback p/ GPS, sem ler placa)
+    - Implantação / Substituição -> lê placa em 'depois' (foto 'antes' só serve de fallback p/ GPS, sem ler placa)
+    - Horizontal / Outro -> não lê placa, apenas GPS/orientação priorizando 'depois'
+    """
+    pendentes = _PENDENTES.pop(uid, {})
+    if not pendentes:
+        return
+
+    eh_placa = data.get("tipo_sinal") == TIPO_VERTICAL
+    acao = data.get("acao_servico")
+
+    if eh_placa and acao == "Remoção":
+        ordem = [("antes", True), ("depois", False)]
+    elif eh_placa:
+        # Implantação ou Substituição: a placa nova do serviço está no 'depois'
+        ordem = [("depois", True), ("antes", False)]
+    else:
+        ordem = [("depois", False), ("antes", False)]
+
+    # Caso só tenha enviado 1 foto (ex: mandou só 'antes' na Implantação ou só 'depois' na Remoção)
+    chaves_presentes = [etapa for etapa, _ in ordem if etapa in pendentes]
+    if not chaves_presentes:
+        for k, (conteudo, mime) in pendentes.items():
+            _mesclar_local(data, extractor.extrair_localizacao(conteudo, mime), ler_placa=eh_placa)
+        return
+
+    for etapa, pode_ler_placa in ordem:
+        if etapa not in pendentes:
+            continue
+        conteudo, mime = pendentes[etapa]
+        # Se o usuário enviou apenas 1 foto no total, tentamos ler placa nela caso seja serviço vertical
+        ler_placa_nesta = pode_ler_placa or (eh_placa and len(chaves_presentes) == 1)
+        _mesclar_local(data, extractor.extrair_localizacao(conteudo, mime), ler_placa=ler_placa_nesta)
+
+        tem_local = bool(data.get("rua") or data.get("latitude") is not None)
+        if tem_local:
+            # Já temos endereço/GPS e já inspecionamos a foto principal da ação!
             break
 
 
 def _avancar(uid: str, data: dict) -> list[Reply]:
+    data["do_catalogo"] = []
     padrao = catalogo.buscar(data.get("tipo_sinal"), data.get("categoria_vertical"), data.get("modelo_placa"))
-    usados = data.setdefault("do_catalogo", [])
     if data.get("tamanho_m2") is None and padrao["tamanho_m2"] is not None:
         data["tamanho_m2"] = padrao["tamanho_m2"]
-        usados.append("tamanho")
+        data["do_catalogo"].append("tamanho")
     if not data.get("material") and padrao["material"]:
         data["material"] = padrao["material"]
-        usados.append("material")
+        data["do_catalogo"].append("material")
 
     placa = data.get("tipo_sinal") == TIPO_VERTICAL
     if not placa and data.get("tamanho_m2") is None:
@@ -248,30 +338,54 @@ def _avancar(uid: str, data: dict) -> list[Reply]:
     return _pergunta_confirma(data)
 
 
-def _depois_do_tipo(uid: str, data: dict) -> list[Reply]:
-    if data["tipo_sinal"] == TIPO_VERTICAL:
-        state.save(uid, "ACAO", data)
-        return [_pergunta_acao()]
-    return _avancar(uid, data)
+def _continuar_apos_local(uid: str, data: dict) -> list[Reply]:
+    """Decide o próximo passo depois que o local já foi obtido (da foto ou digitado)."""
+    if data.get("tipo_sinal") == TIPO_VERTICAL:
+        cat_auto = data.get("categoria_detectada")
+        mod_auto = data.get("modelo_detectado")
+
+        avisos = []
+        if mod_auto:
+            avisos.append(f"🪪 Placa reconhecida ({data['acao_servico'].lower()}): {mod_auto}")
+        elif cat_auto:
+            avisos.append(f"🪪 Categoria reconhecida: {cat_auto}")
+        if data.get("texto_placa"):
+            avisos.append(f"📝 Texto: {data['texto_placa']}")
+        prefixo = [Reply("\n".join(avisos))] if avisos else []
+
+        if cat_auto == ENDERECAMENTO and mod_auto in MODELOS_PLACA:
+            data["categoria_vertical"] = ENDERECAMENTO
+            data["modelo_placa"] = mod_auto
+            data["placa_automatica"] = True
+            return prefixo + _avancar(uid, data)
+
+        if cat_auto == TRANSITO:
+            data["categoria_vertical"] = TRANSITO
+            if mod_auto:
+                data["modelo_placa"] = mod_auto
+                data["placa_automatica"] = True
+            return prefixo + _avancar(uid, data)
+
+        state.save(uid, "CATEGORIA", data)
+        return prefixo + [_pergunta_categoria()]
+
+    # Caso não seja placa (Horizontal / Outro): se a IA viu pintura no chão, já marca Horizontal
+    if data.get("orientacao_foto") == "horizontal":
+        data["tipo_sinal"] = TIPO_HORIZONTAL
+        data["tipo_automatico"] = True
+        return [Reply(f"🔎 Identificado na foto: {TIPO_HORIZONTAL}")] + _avancar(uid, data)
+
+    state.save(uid, "TIPO_NAO_PLACA", data)
+    return [_pergunta_tipo_nao_placa()]
 
 
-def _seguir_para_tipo(uid: str, data: dict) -> list[Reply]:
-    tipo = data.get("tipo_detectado")
-    if not tipo:
-        state.save(uid, "TIPO", data)
-        return [_pergunta_tipo()]
-    data["tipo_sinal"] = tipo
-    data["tipo_automatico"] = True
-    return [Reply(f"🔎 Tipo identificado na foto: {tipo}")] + _depois_do_tipo(uid, data)
-
-
-def _depois_das_fotos(uid: str, data: dict) -> list[Reply]:
-    _ler_localizacao(uid, data)
+def _processar_apos_acao(uid: str, data: dict) -> list[Reply]:
+    _ler_fotos_conforme_acao(uid, data)
     if not data.get("rua") and data.get("latitude") is None:
         state.save(uid, "LOCAL", data)
         return [Reply("Não consegui ler a localização nas fotos. Digite no formato: Rua X, Bairro Y")]
     local = _texto_local(data.get("rua"), data.get("bairro"), data.get("latitude"), data.get("longitude"))
-    return [Reply(f"📍 Local lido: {local}")] + _seguir_para_tipo(uid, data)
+    return [Reply(f"📍 Local lido: {local}")] + _continuar_apos_local(uid, data)
 
 
 def _ir_para_previa_relatorio(uid: str, data: dict) -> list[Reply]:
@@ -309,7 +423,6 @@ def iniciar_relatorio(user_id: int) -> list[Reply]:
 
 
 def fechar_relatorios_automaticos() -> list[str]:
-    """Chamado às 21h: envia automaticamente apenas para quem trabalhou hoje e ainda não enviou relatório."""
     todos_hoje = relatorio.listar_servicos_do_dia()
     ja_enviaram = relatorio.usuarios_com_relatorio_hoje()
     mensagens_supervisor = []
@@ -377,15 +490,17 @@ def receber_foto(user_id: int, nome: str, conteudo: bytes) -> list[Reply]:
     foto = armazenamento.salvar_foto(conteudo, arquivo, mime)
 
     if step == "AGUARDANDO_FOTO":
-        _PENDENTES[uid] = [(conteudo, mime)]
+        _PENDENTES[uid] = {"pendente": (conteudo, mime)}
         data = {"fotos_enviadas": {}, "pendente": foto,
                 "usuario": seguranca.limpar_texto(f"{nome} ({uid})")}
         state.save(uid, "ROTULO", data)
         return [_pergunta_rotulo()]
 
-    _PENDENTES.setdefault(uid, []).append((conteudo, mime))
-    data["fotos_enviadas"][data.pop("faltando")] = foto
-    return _depois_das_fotos(uid, data)
+    etapa_extra = data.pop("faltando")
+    _PENDENTES.setdefault(uid, {})[etapa_extra] = (conteudo, mime)
+    data["fotos_enviadas"][etapa_extra] = foto
+    state.save(uid, "ACAO_INICIAL", data)
+    return [_pergunta_acao_inicial()]
 
 
 def receber_texto(user_id: int, texto: str) -> list[Reply]:
@@ -502,6 +617,8 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
         rotulo = ROTULOS.get(texto)
         if not rotulo:
             return [_pergunta_rotulo()]
+        if uid in _PENDENTES and "pendente" in _PENDENTES[uid]:
+            _PENDENTES[uid][rotulo] = _PENDENTES[uid].pop("pendente")
         data["fotos_enviadas"][rotulo] = data.pop("pendente")
         data["faltando"] = "depois" if rotulo == "antes" else "antes"
         state.save(uid, "FOTO_EXTRA", data)
@@ -510,8 +627,18 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
     if step == "FOTO_EXTRA":
         if texto == PULAR:
             data.pop("faltando", None)
-            return _depois_das_fotos(uid, data)
+            state.save(uid, "ACAO_INICIAL", data)
+            return [_pergunta_acao_inicial()]
         return [Reply(f"Envie a foto do {data['faltando']} ou toque em Pular.", [PULAR])]
+
+    if step == "ACAO_INICIAL":
+        if texto in ACOES_SERVICO:
+            data["tipo_sinal"] = TIPO_VERTICAL
+            data["acao_servico"] = texto
+            return _processar_apos_acao(uid, data)
+        if texto == OPCAO_NAO_PLACA:
+            return _processar_apos_acao(uid, data)
+        return [_pergunta_acao_inicial()]
 
     if step == "LOCAL":
         rua, _, bairro = texto.partition(",")
@@ -519,25 +646,19 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
         if not rua:
             return [Reply("Não entendi. Digite no formato: Rua X, Bairro Y")]
         data.update(rua=rua, bairro=bairro)
-        return _seguir_para_tipo(uid, data)
+        return _continuar_apos_local(uid, data)
 
-    if step == "TIPO":
-        if texto not in TIPOS:
-            return [_pergunta_tipo()]
+    if step == "TIPO_NAO_PLACA":
+        if texto not in TIPOS_NAO_PLACA:
+            return [_pergunta_tipo_nao_placa()]
         data["tipo_sinal"] = texto
-        return _depois_do_tipo(uid, data)
-
-    if step == "ACAO":
-        if texto not in ACOES_SERVICO:
-            return [_pergunta_acao()]
-        data["acao_servico"] = texto
-        state.save(uid, "CATEGORIA", data)
-        return [_pergunta_categoria()]
+        return _avancar(uid, data)
 
     if step == "CATEGORIA":
         if texto not in CATEGORIAS:
             return [_pergunta_categoria()]
         data["categoria_vertical"] = texto
+        data.pop("modelo_placa", None)
         if texto == ENDERECAMENTO:
             state.save(uid, "MODELO", data)
             return [_pergunta_modelo()]
@@ -568,6 +689,15 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
         return _avancar(uid, data)
 
     if step == "CONFIRMA":
+        if texto == CORRIGIR_PLACA and data.get("tipo_sinal") == TIPO_VERTICAL:
+            data.pop("categoria_vertical", None)
+            data.pop("modelo_placa", None)
+            data.pop("placa_automatica", None)
+            data.pop("tamanho_m2", None)
+            data.pop("material", None)
+            state.save(uid, "CATEGORIA", data)
+            return [_pergunta_categoria()]
+
         if texto == CONFIRMAR:
             data["registrado_em"] = datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
             try:
