@@ -4,7 +4,8 @@ from zoneinfo import ZoneInfo
 
 from telegram import InputFile, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
-
+from telegram.constants import ChatAction  # adicione este import no topo do bot.py
+from . import config, flow, state          # adicione 'state' no import da pasta app
 from . import config, flow
 
 TZ = ZoneInfo("America/Sao_Paulo")
@@ -72,22 +73,85 @@ async def cmd_relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _responder(update, context, flow.iniciar_relatorio(uid))
 
 
-async def on_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+EXTENSOES_IMAGEM = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
+
+
+async def on_foto_comprimida(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bloqueia foto enviada pela galeria normal (que apaga o EXIF/GPS) e ensina a mandar como Arquivo."""
+    if not _autorizado(update.effective_user.id):
+        return
+    await update.effective_message.reply_text(
+        "⚠️ Foto comprimida detectada (o Telegram remove o GPS/metadados assim).\n\n"
+        "Por favor, envie como ARQUIVO para manter os metadados originais:\n"
+        "📎 Toque no clipe -> 📁 Arquivo -> Galeria (ou escolha a foto original)."
+    )
+
+
+async def on_arquivo_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Mostra aviso imediato antes de baixar os MBs da foto original."""
     user = update.effective_user
     if not _autorizado(user.id):
         return
     msg = update.effective_message
-    tg_file = await (msg.photo[-1].get_file() if msg.photo else msg.document.get_file())
-    conteudo = bytes(await tg_file.download_as_bytearray())
-    nome = user.full_name or user.username or str(user.id)
-    await _responder(update, context, flow.receber_foto(user.id, nome, conteudo))
+    doc = msg.document
+    if not doc:
+        return
+
+    nome_arq = (doc.file_name or "").lower()
+    mime_doc = (doc.mime_type or "").lower()
+    if not (mime_doc.startswith("image/") or nome_arq.endswith(EXTENSOES_IMAGEM)):
+        await msg.reply_text("Formato não suportado. Envie o arquivo da foto em JPG, PNG ou WEBP.")
+        return
+
+    aviso = await msg.reply_text("📥 Recebendo foto original em alta resolução, aguarde...")
+    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_PHOTO)
+
+    try:
+        tg_file = await doc.get_file()
+        conteudo = bytes(await tg_file.download_as_bytearray())
+        nome = user.full_name or user.username or str(user.id)
+        replies = await asyncio.to_thread(flow.receber_foto, user.id, nome, conteudo)
+    finally:
+        try:
+            await aviso.delete()
+        except Exception:  # noqa: BLE001
+            pass
+
+    await _responder(update, context, replies)
 
 
 async def on_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Exibe mensagem de 'Analisando imagem...' na etapa da IA e ao gerar o PDF."""
     user = update.effective_user
     if not _autorizado(user.id):
         return
-    await _responder(update, context, flow.receber_texto(user.id, update.effective_message.text or ""))
+
+    msg = update.effective_message
+    texto = (msg.text or "").strip()
+    etapa_atual = state.get(str(user.id))["step"]
+
+    aviso = None
+    # 1) Etapa em que o Gemini faz o OCR da placa e do endereço
+    if etapa_atual == "ACAO_INICIAL" and texto in (*flow.ACOES_SERVICO, flow.OPCAO_NAO_PLACA):
+        aviso = await msg.reply_text("🔎 Analisando a imagem com IA (lendo endereço e placa), aguarde...")
+        await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    # 2) Etapas em que o bot monta o PDF com fotos ou dispara o e-mail com .zip
+    elif (etapa_atual == "REL_AJUDANTES" and texto in (flow.SEM_AJUDANTES, flow.CONCLUIR_AJUDANTES)) or (
+        etapa_atual == "REL_CONFIRMA" and texto == flow.ENVIAR_RELATORIO
+    ):
+        aviso = await msg.reply_text("⏳ Gerando relatório em PDF e preparando arquivos, aguarde...")
+        await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+
+    try:
+        replies = await asyncio.to_thread(flow.receber_texto, user.id, texto)
+    finally:
+        if aviso is not None:
+            try:
+                await aviso.delete()
+            except Exception:  # noqa: BLE001
+                pass
+
+    await _responder(update, context, replies)
 
 
 async def _loop_relatorio_21h(app: Application):
@@ -118,7 +182,8 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("cancelar", cmd_cancelar))
     app.add_handler(CommandHandler("relatorio", cmd_relatorio))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_foto))
+    app.add_handler(MessageHandler(filters.PHOTO, on_foto_comprimida))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_arquivo_foto))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_texto))
     print("Bot de sinalização v1.0 rodando...")
     app.run_polling()
