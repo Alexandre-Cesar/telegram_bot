@@ -47,7 +47,9 @@ if ARMAZENAMENTO == "google" and not SHEET_ID:
 CATALOGO_PATH = os.getenv("CATALOGO_PATH", "catalogo_placas.csv")
 CATALOGO_DELIMITADOR = os.getenv("CATALOGO_DELIMITADOR", ";")
 EQUIPE_PATH = os.getenv("EQUIPE_PATH", "equipe.csv")
+FROTA_PATH = os.getenv("FROTA_PATH", "frota.csv")
 
+# Cata
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 MAX_FOTO_MB = int(os.getenv("MAX_FOTO_MB", "10"))
 
