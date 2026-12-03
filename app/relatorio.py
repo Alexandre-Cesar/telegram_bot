@@ -176,42 +176,44 @@ def _coletar_anexos_fotos(servicos: list[dict]) -> list[tuple[Path, str]]:
 
 
 def gerar_zips_implantacoes(servicos: list[dict], resumo: dict, max_bytes: int) -> list[tuple[bytes, str]]:
-    """Monta .zip contendo apenas Implantações no schema:
-    [CODIGO/]<RUA-OU-BAIRRO>/ANTES/foto.jpg e DEPOIS/foto.jpg (sem numeração fixa; só desempata se repetir o mesmo local).
+    """Monta .zip contendo apenas Implantações fixado na hierarquia:
+    <modelo_placa>/<local>/antes/foto.jpg
+    <modelo_placa>/<local>/depois/foto.jpg
     """
+    implantacoes = [
+        s for s in servicos
+        if (s.get("acao_servico") or "").strip() == "Implantação"
+    ]
+    # Ordena por modelo da placa (ex: B1, B2, S2...) para organizar as pastas na raiz do .zip
+    implantacoes.sort(key=lambda s: _slug_arquivo(_identificar_placa(s), 20, sep="-").upper())
+
     grupos_implantacao: list[tuple[list[tuple[str, Path]], int]] = []
     nomes_usados: dict[str, int] = {}
 
-    for s in servicos:
-        if (s.get("acao_servico") or "").strip() != "Implantação":
-            continue
-
+    for s in implantacoes:
         foto_antes = _resolver_caminho_foto(s.get("link_foto_antes", ""))
         foto_depois = _resolver_caminho_foto(s.get("link_foto_depois", ""))
         if not foto_antes and not foto_depois:
             continue
 
-        pasta_base = _nome_base_pasta_zip(s)
-        if config.ZIP_PASTA_CODIGO:
-            codigo = _slug_arquivo(_identificar_placa(s), 15, sep="-").upper()
-            chave_pasta = f"{codigo}/{pasta_base}"
-        else:
-            chave_pasta = pasta_base
+        modelo_pasta = _slug_arquivo(_identificar_placa(s), 20, sep="-").upper()
+        local_pasta = _nome_base_pasta_zip(s)
+        chave_local = f"{modelo_pasta}/{local_pasta}"
 
-        # Primeira placa na rua fica só o nome limpo; se houver outra igual no mesmo envio, evita colisão
-        ocorrencia = nomes_usados.get(chave_pasta, 0) + 1
-        nomes_usados[chave_pasta] = ocorrencia
-        prefixo_pasta = chave_pasta if ocorrencia == 1 else f"{chave_pasta}-{ocorrencia}"
+        # Se houver mais de uma placa do mesmo modelo na mesma rua no dia, desempata o local (-2, -3...)
+        ocorrencia = nomes_usados.get(chave_local, 0) + 1
+        nomes_usados[chave_local] = ocorrencia
+        prefixo_pasta = chave_local if ocorrencia == 1 else f"{chave_local}-{ocorrencia}"
 
         entradas: list[tuple[str, Path]] = []
         bytes_grupo = 0
         if foto_antes:
             ext_a = foto_antes.suffix.lower() or ".jpg"
-            entradas.append((f"{prefixo_pasta}/ANTES/foto{ext_a}", foto_antes))
+            entradas.append((f"{prefixo_pasta}/antes/foto{ext_a}", foto_antes))
             bytes_grupo += foto_antes.stat().st_size
         if foto_depois:
             ext_d = foto_depois.suffix.lower() or ".jpg"
-            entradas.append((f"{prefixo_pasta}/DEPOIS/foto{ext_d}", foto_depois))
+            entradas.append((f"{prefixo_pasta}/depois/foto{ext_d}", foto_depois))
             bytes_grupo += foto_depois.stat().st_size
 
         grupos_implantacao.append((entradas, bytes_grupo))
