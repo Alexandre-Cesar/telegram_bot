@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import armazenamento, catalogo, config, equipe, extractor, relatorio, seguranca, state
+from . import armazenamento, catalogo, config, equipe, frota,  extractor, relatorio, seguranca, state
 
 TIPO_HORIZONTAL = "Sinal horizontal (chão)"
 TIPO_VERTICAL = "Sinal vertical (placa)"
@@ -30,7 +30,7 @@ OPCAO_NAO_PLACA = "Horizontal / Outro"
 CATEGORIAS = ["Endereçamento", "Sinalização de trânsito"]
 ENDERECAMENTO = CATEGORIAS[0]
 TRANSITO = CATEGORIAS[1]
-SERIES_PLACA = {"B": 6, "S": 5, "L": 5}
+SERIES_PLACA = {"B": 6, "S": 5, "L": 5, "T": 1}
 MODELOS_PLACA = [f"{serie}{n}" for serie, ate in SERIES_PLACA.items() for n in range(1, ate + 1)]
 ROTULOS = {"Antes": "antes", "Depois": "depois"}
 PULAR = "Pular"
@@ -119,6 +119,17 @@ def _pergunta_encarregado(qtd: int) -> Reply:
         f"Foram encontrados {qtd} serviço(s) registrados hoje neste aparelho.\n\n"
         "Qual o nome do encarregado responsável?"
     )
+
+def _pergunta_veiculo(encarregado: str) -> Reply:
+    lista = frota.listar_veiculos()
+    if lista:
+        linhas = [[v] for v in lista]
+        return Reply(
+            f"Encarregado: {encarregado}\n\n"
+            "Selecione o veículo utilizado hoje na lista (ou digite outro veículo/placa):",
+            linhas,
+        )
+    return Reply(f"Encarregado: {encarregado}\nQual veículo foi utilizado hoje? (ex: Strada - ABC-1234)")
 
 
 def _pergunta_ajudantes(selecionados: list[str]) -> Reply:
@@ -526,12 +537,12 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
             return [_pergunta_encarregado(data.get("qtd_servicos", 0))]
         data["encarregado"] = encarregado
         state.save(uid, "REL_VEICULO", data)
-        return [Reply(f"Encarregado: {encarregado}\nQual veículo foi utilizado hoje? (ex: Strada ABC-1234)")]
+        return [_pergunta_veiculo(encarregado)]
 
     if step == "REL_VEICULO":
         veiculo = seguranca.limpar_texto(texto, 80)
         if not veiculo:
-            return [Reply("Digite o veículo utilizado hoje (ex: Strada ABC-1234).")]
+            return [_pergunta_veiculo(data.get("encarregado", "-"))]
         data["veiculo"] = veiculo
         data["ajudantes_lista"] = []
         state.save(uid, "REL_AJUDANTES", data)
