@@ -4,3 +4,4 @@ token.json
 *.db
 __pycache__/
 .venv/
+.dados/

@@ -1,9 +1,11 @@
-"""Lê dados/registros.csv, consolida todos os serviços do dia, grava dados/relatorios.csv e envia."""
+"""Lê dados/registros.csv, consolida o dia, gera PDF com fotos, monta .zip de implantações e envia e-mail."""
 import csv
+import io
 import re
 import smtplib
 import threading
 import unicodedata
+import zipfile
 from collections import Counter
 from datetime import datetime
 from email.message import EmailMessage
@@ -11,7 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
-from . import config
+from . import config, pdf_relatorio
 from .colunas import COLUNAS_RELATORIO
 from .seguranca import detectar_mime, neutralizar_formula
 
@@ -46,22 +48,19 @@ def _parse_m2(valor: str) -> float | None:
 
 
 def _fmt_num(valor: float) -> str:
-    """Formata número sem '.0' desnecessário e com vírgula decimal (ex: 12.0 -> '12', 12.5 -> '12,5')."""
     arredondado = round(valor, 2)
     if arredondado.is_integer():
         return str(int(arredondado))
     return f"{arredondado:.2f}".rstrip("0").rstrip(".").replace(".", ",")
 
 
-def _slug_arquivo(texto: str, limite: int = 25) -> str:
-    """Limpa acentos e caracteres especiais para montar um nome de anexo legível."""
-    sem_acento = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode("ascii")
-    limpo = re.sub(r"[^A-Za-z0-9]+", "_", sem_acento).strip("_")
-    return limpo[:limite] or "item"
+def _slug_arquivo(texto: str, limite: int = 35, sep: str = "_") -> str:
+    sem_acento = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode("ascii")
+    limpo = re.sub(r"[^A-Za-z0-9]+", sep, sem_acento).strip(sep)
+    return limpo[:limite] or "SINALIZACAO"
 
 
 def _resolver_caminho_foto(link: str) -> Path | None:
-    """Localiza o arquivo da foto em dados/fotos/ com trava contra leitura fora da pasta."""
     if not link:
         return None
     bruto = link.strip().lstrip("'")
@@ -82,15 +81,82 @@ def _resolver_caminho_foto(link: str) -> Path | None:
     return None
 
 
+def _nome_base_pasta_zip(servico: dict) -> str:
+    """Usa o nome da rua; se não houver, usa bairro/RA ou cidade (sem numeração artificial)."""
+    rua = (servico.get("rua") or "").lstrip("'").strip()
+    bairro = (servico.get("bairro") or "").lstrip("'").strip()
+    cidade = (servico.get("cidade") or "").lstrip("'").strip()
+
+    if rua and bairro:
+        escolhido = f"{rua}-{bairro}"
+    else:
+        escolhido = rua or bairro or cidade or "LOCAL-NAO-INFORMADO"
+
+    return _slug_arquivo(escolhido, limite=45, sep="-").upper()
+
+
+def _montar_itens_pdf_fotos(servicos: list[dict]) -> list[dict]:
+    """Prepara os cards fotográficos para o gerador de PDF."""
+    itens: list[dict] = []
+    for idx, s in enumerate(servicos, start=1):
+        foto_antes = _resolver_caminho_foto(s.get("link_foto_antes", ""))
+        foto_depois = _resolver_caminho_foto(s.get("link_foto_depois", ""))
+        if not foto_antes and not foto_depois:
+            continue
+
+        acao = (s.get("acao_servico") or "").lstrip("'").strip()
+        tipo = (s.get("tipo_sinal") or "").lstrip("'").strip()
+        if acao:
+            placa = _identificar_placa(s)
+            titulo = f"{acao} | Placa {placa}"
+        else:
+            mat = (s.get("material") or "").lstrip("'").strip()
+            m2 = s.get("tamanho_m2_num")
+            comp = f" - {mat}" if mat else ""
+            if m2:
+                comp += f" ({_fmt_num(m2)} m²)"
+            titulo = f"{tipo or 'Serviço'}{comp}"
+
+        rua = (s.get("rua") or "").lstrip("'").strip()
+        bairro = (s.get("bairro") or "").lstrip("'").strip()
+        cidade = (s.get("cidade") or "").lstrip("'").strip()
+        partes_loc = [p for p in (rua, bairro, cidade) if p]
+        local_str = " - ".join(partes_loc) or "Não informado"
+
+        lat = (s.get("latitude") or "").strip()
+        lon = (s.get("longitude") or "").strip()
+        texto_placa = (s.get("texto_placa") or "").lstrip("'").strip()
+        extras = []
+        if lat and lon:
+            extras.append(f"GPS: {lat}, {lon}")
+        if texto_placa:
+            extras.append(f"Placa: {texto_placa}")
+        detalhe_extra = "   |   ".join(extras) if extras else "GPS: não informado"
+
+        reg_em = (s.get("registrado_em") or "").strip()
+        horario = reg_em.split(" ")[1] if " " in reg_em else reg_em
+
+        itens.append({
+            "numero": idx,
+            "titulo": titulo,
+            "horario": horario,
+            "local": local_str,
+            "detalhe_extra": detalhe_extra,
+            "foto_antes": foto_antes,
+            "foto_depois": foto_depois,
+        })
+    return itens
+
+
 def _coletar_anexos_fotos(servicos: list[dict]) -> list[tuple[Path, str]]:
-    """Devolve lista de (caminho_no_disco, nome_amigavel_no_email) sem duplicar arquivos."""
+    """Coleta todas as fotos individuais do dia com nomes legíveis para o e-mail."""
     anexos: list[tuple[Path, str]] = []
     vistos: set[Path] = set()
 
     for idx, s in enumerate(servicos, start=1):
         acao_ou_tipo = (s.get("acao_servico") or s.get("tipo_sinal") or "servico").lstrip("'")
         detalhe = (s.get("modelo_placa") or s.get("material") or "").lstrip("'")
-        rua = (s.get("rua") or "").lstrip("'")
+        rua = (s.get("rua") or s.get("bairro") or "").lstrip("'")
 
         partes_nome = [f"{idx:03d}", _slug_arquivo(acao_ou_tipo, 15)]
         if detalhe:
@@ -109,32 +175,86 @@ def _coletar_anexos_fotos(servicos: list[dict]) -> list[tuple[Path, str]]:
     return anexos
 
 
-def _dividir_em_lotes(anexos: list[tuple[Path, str]], max_bytes: int) -> list[list[tuple[Path, str]]]:
-    """Divide os anexos em lotes para não estourar o limite de ~25 MB dos servidores de e-mail."""
-    if not anexos:
-        return [[]]
+def gerar_zips_implantacoes(servicos: list[dict], resumo: dict, max_bytes: int) -> list[tuple[bytes, str]]:
+    """Monta .zip contendo apenas Implantações no schema:
+    [CODIGO/]<RUA-OU-BAIRRO>/ANTES/foto.jpg e DEPOIS/foto.jpg (sem numeração fixa; só desempata se repetir o mesmo local).
+    """
+    grupos_implantacao: list[tuple[list[tuple[str, Path]], int]] = []
+    nomes_usados: dict[str, int] = {}
 
-    lotes: list[list[tuple[Path, str]]] = []
-    lote_atual: list[tuple[Path, str]] = []
-    bytes_atual = 0
-
-    for caminho, nome_anexo in anexos:
-        try:
-            tamanho = caminho.stat().st_size
-        except OSError:
+    for s in servicos:
+        if (s.get("acao_servico") or "").strip() != "Implantação":
             continue
 
-        if lote_atual and (bytes_atual + tamanho > max_bytes):
-            lotes.append(lote_atual)
+        foto_antes = _resolver_caminho_foto(s.get("link_foto_antes", ""))
+        foto_depois = _resolver_caminho_foto(s.get("link_foto_depois", ""))
+        if not foto_antes and not foto_depois:
+            continue
+
+        pasta_base = _nome_base_pasta_zip(s)
+        if config.ZIP_PASTA_CODIGO:
+            codigo = _slug_arquivo(_identificar_placa(s), 15, sep="-").upper()
+            chave_pasta = f"{codigo}/{pasta_base}"
+        else:
+            chave_pasta = pasta_base
+
+        # Primeira placa na rua fica só o nome limpo; se houver outra igual no mesmo envio, evita colisão
+        ocorrencia = nomes_usados.get(chave_pasta, 0) + 1
+        nomes_usados[chave_pasta] = ocorrencia
+        prefixo_pasta = chave_pasta if ocorrencia == 1 else f"{chave_pasta}-{ocorrencia}"
+
+        entradas: list[tuple[str, Path]] = []
+        bytes_grupo = 0
+        if foto_antes:
+            ext_a = foto_antes.suffix.lower() or ".jpg"
+            entradas.append((f"{prefixo_pasta}/ANTES/foto{ext_a}", foto_antes))
+            bytes_grupo += foto_antes.stat().st_size
+        if foto_depois:
+            ext_d = foto_depois.suffix.lower() or ".jpg"
+            entradas.append((f"{prefixo_pasta}/DEPOIS/foto{ext_d}", foto_depois))
+            bytes_grupo += foto_depois.stat().st_size
+
+        grupos_implantacao.append((entradas, bytes_grupo))
+
+    if not grupos_implantacao:
+        return []
+
+    lotes_zip: list[list[tuple[str, Path]]] = []
+    lote_atual: list[tuple[str, Path]] = []
+    acumulado = 0
+
+    for entradas, tamanho in grupos_implantacao:
+        if lote_atual and (acumulado + tamanho > max_bytes):
+            lotes_zip.append(lote_atual)
             lote_atual = []
-            bytes_atual = 0
+            acumulado = 0
+        lote_atual.extend(entradas)
+        acumulado += tamanho
+    if lote_atual:
+        lotes_zip.append(lote_atual)
 
-        lote_atual.append((caminho, nome_anexo))
-        bytes_atual += tamanho
+    data_limpa = str(resumo.get("data_referencia", "hoje")).replace("/", "-")
+    enc_limpo = _slug_arquivo(resumo.get("encarregado", "equipe"), 20)
+    total = len(lotes_zip)
 
-    if lote_atual or not lotes:
-        lotes.append(lote_atual)
-    return lotes
+    arquivos_zip: list[tuple[bytes, str]] = []
+    for i, entradas_lote in enumerate(lotes_zip, start=1):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            for arcname, caminho in entradas_lote:
+                try:
+                    zf.write(caminho, arcname=arcname)
+                except OSError:
+                    continue
+        sufixo = f"_parte{i}" if total > 1 else ""
+        nome_zip = f"Implantacoes_{data_limpa}_{enc_limpo}{sufixo}.zip"
+        arquivos_zip.append((buf.getvalue(), nome_zip))
+
+    return arquivos_zip
+
+
+def gerar_pdf_relatorio(resumo: dict) -> tuple[bytes, str]:
+    return pdf_relatorio.gerar_pdf(resumo)
 
 
 def _identificar_placa(servico: dict) -> str:
@@ -285,12 +405,13 @@ def consolidar(
         "quebra_por_acao": quebra_por_acao,
         "materiais_m2": materiais_m2,
         "lista_locais": locais,
+        "servicos_brutos": servicos,
+        "itens_pdf_fotos": _montar_itens_pdf_fotos(servicos),
         "anexos_fotos": _coletar_anexos_fotos(servicos),
     }
 
 
 def formatar_mensagem(resumo: dict) -> str:
-    """Gera o texto limpo (usado no Telegram e no corpo principal do e-mail, sem anexos no Telegram)."""
     cabecalho = "📋 RELATÓRIO DIÁRIO DE SINALIZAÇÃO"
     if resumo["modo_envio"] == "automatico_21h":
         cabecalho += " (ENVIO AUTOMÁTICO)"
@@ -365,61 +486,107 @@ def email_configurado() -> bool:
     return bool(config.SMTP_HOST and config.SMTP_USER and config.SMTP_PASS and config.RELATORIO_EMAIL_DESTINO)
 
 
-def _montar_mensagens_email(resumo: dict, texto: str) -> list[EmailMessage]:
-    """Monta 1 ou mais e-mails anexando as fotos do dia (divide em partes só se passar de SMTP_MAX_MB)."""
-    anexos = resumo.get("anexos_fotos", [])
+def _montar_mensagens_email(
+    resumo: dict,
+    texto: str,
+    pdf_bytes: bytes | None = None,
+    pdf_nome: str | None = None,
+) -> list[EmailMessage]:
     max_bytes = max(1, config.SMTP_MAX_MB) * 1024 * 1024
-    lotes = _dividir_em_lotes(anexos, max_bytes)
+
+    if pdf_bytes is None or not pdf_nome:
+        pdf_bytes, pdf_nome = gerar_pdf_relatorio(resumo)
+
+    zips_imp = gerar_zips_implantacoes(resumo.get("servicos_brutos", []), resumo, max_bytes)
+    fotos = resumo.get("anexos_fotos", [])
+
+    fila_anexos: list[tuple[bytes | Path, str, str, str, int]] = [
+        (pdf_bytes, "application", "pdf", pdf_nome, len(pdf_bytes))
+    ]
+    for z_bytes, z_nome in zips_imp:
+        fila_anexos.append((z_bytes, "application", "zip", z_nome, len(z_bytes)))
+
+    for caminho, nome_foto in fotos:
+        try:
+            tam = caminho.stat().st_size
+        except OSError:
+            continue
+        fila_anexos.append((caminho, "image", "jpeg", nome_foto, tam))
+
+    lotes: list[list[tuple[bytes | Path, str, str, str]]] = []
+    atual: list[tuple[bytes | Path, str, str, str]] = []
+    bytes_atual = 0
+    for origem, mtype, stype, fname, tam in fila_anexos:
+        if atual and (bytes_atual + tam > max_bytes):
+            lotes.append(atual)
+            atual = []
+            bytes_atual = 0
+        atual.append((origem, mtype, stype, fname))
+        bytes_atual += tam
+    if atual or not lotes:
+        lotes.append(atual)
+
     total_partes = len(lotes)
     assunto_base = f"Relatório Sinalização - {resumo['data_referencia']} - {resumo['encarregado']}"
-
     mensagens: list[EmailMessage] = []
+
     for indice, lote in enumerate(lotes, start=1):
         msg = EmailMessage()
-        sufixo = f" (Fotos {indice}/{total_partes})" if total_partes > 1 else ""
+        sufixo = f" (Parte {indice}/{total_partes})" if total_partes > 1 else ""
         msg["Subject"] = f"{assunto_base}{sufixo}"
         msg["From"] = config.SMTP_USER
         msg["To"] = ", ".join(config.RELATORIO_EMAIL_DESTINO)
 
         if indice == 1:
-            rodape = ""
-            if anexos:
-                rodape = f"\n\n📎 Total de fotos registradas no dia: {len(anexos)}"
-                if total_partes > 1:
-                    rodape += f" (enviadas em {total_partes} e-mails por limite de tamanho — Parte 1/{total_partes})."
-            msg.set_content(texto + rodape)
+            notas = ["", f"📄 Relatório em PDF (com registro fotográfico): {pdf_nome}"]
+            if zips_imp:
+                notas.append(f"🗂️ Pacote .zip de implantações anexado ({len(zips_imp)} arquivo(s))")
+            if fotos:
+                notas.append(f"📎 Fotos originais anexadas: {len(fotos)}")
+            if total_partes > 1:
+                notas.append(f"⚠️ Anexos divididos em {total_partes} e-mails por limite de tamanho.")
+            msg.set_content(texto + "\n" + "\n".join(notas))
         else:
             msg.set_content(
-                f"Continuação das fotos do relatório diário de {resumo['encarregado']} "
+                f"Continuação dos anexos do relatório diário de {resumo['encarregado']} "
                 f"({resumo['data_referencia']}) — Parte {indice}/{total_partes}."
             )
 
-        for caminho, nome_anexo in lote:
-            try:
-                conteudo = caminho.read_bytes()
-            except OSError:
-                continue
-            mime = detectar_mime(conteudo) or "image/jpeg"
-            maintype, _, subtype = mime.partition("/")
-            msg.add_attachment(conteudo, maintype=maintype, subtype=subtype or "jpeg", filename=nome_anexo)
+        for origem, mtype, stype, fname in lote:
+            if isinstance(origem, Path):
+                try:
+                    conteudo = origem.read_bytes()
+                except OSError:
+                    continue
+                mime_real = detectar_mime(conteudo) or "image/jpeg"
+                mtype, _, stype = mime_real.partition("/")
+            else:
+                conteudo = origem
+
+            msg.add_attachment(conteudo, maintype=mtype, subtype=stype or "octet-stream", filename=fname)
 
         mensagens.append(msg)
 
     return mensagens
 
 
-def enviar_email(resumo: dict, texto: str):
+def enviar_email(
+    resumo: dict,
+    texto: str,
+    pdf_bytes: bytes | None = None,
+    pdf_nome: str | None = None,
+):
     if not email_configurado():
         return
 
-    mensagens = _montar_mensagens_email(resumo, texto)
+    mensagens = _montar_mensagens_email(resumo, texto, pdf_bytes=pdf_bytes, pdf_nome=pdf_nome)
     if config.SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=60) as srv:
+        with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=90) as srv:
             srv.login(config.SMTP_USER, config.SMTP_PASS)
             for msg in mensagens:
                 srv.send_message(msg)
     else:
-        with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=60) as srv:
+        with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=90) as srv:
             srv.starttls()
             srv.login(config.SMTP_USER, config.SMTP_PASS)
             for msg in mensagens:

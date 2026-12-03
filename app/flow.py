@@ -3,12 +3,12 @@
 Fluxo de cadastro de serviço:
 AGUARDANDO_FOTO -> (foto) -> ROTULO -> FOTO_EXTRA -> ACAO_INICIAL
                 -> (IA lê 'antes' na Remoção ou 'depois' na Implantação/Substituição)
-                -> [LOCAL] -> [CATEGORIA -> [MODELO]] (se placa não reconhecida na foto)
-                -> [TIPO_OUTRO -> TAMANHO -> MATERIAL] (se Horizontal / Outro)
+                -> [LOCAL] -> [CATEGORIA -> [MODELO]]
+                -> [TIPO_NAO_PLACA -> TAMANHO -> MATERIAL]
                 -> CONFIRMA -> salva no registros.csv
 
 Fluxo de envio do relatório diário (/relatorio ou botão):
-AGUARDANDO_FOTO -> REL_ENCARREGADO -> REL_VEICULO -> REL_AJUDANTES -> REL_CONFIRMA
+AGUARDANDO_FOTO -> REL_ENCARREGADO -> REL_VEICULO -> REL_AJUDANTES -> REL_CONFIRMA (PDF)
 """
 import math
 import re
@@ -24,7 +24,7 @@ TIPO_VERTICAL = "Sinal vertical (placa)"
 TIPO_OUTRO = "Outro"
 TIPOS_NAO_PLACA = [TIPO_HORIZONTAL, TIPO_OUTRO]
 
-ACOES_SERVICO = list(relatorio.ACOES_PLACA)  # ["Implantação", "Substituição", "Remoção"]
+ACOES_SERVICO = list(relatorio.ACOES_PLACA)
 OPCAO_NAO_PLACA = "Horizontal / Outro"
 
 CATEGORIAS = ["Endereçamento", "Sinalização de trânsito"]
@@ -48,7 +48,6 @@ TZ = ZoneInfo("America/Sao_Paulo")
 _CONFIANCA = {"baixa": 0, "media": 1, "alta": 2}
 _RE_PLACA_TRANSITO = re.compile(r"^[RAIS]-\d{1,3}[A-Z]?$")
 
-# Guarda bytes das fotos em memória até extrair: {uid: {"pendente"|"antes"|"depois": (bytes, mime)}}
 _PENDENTES: dict[str, dict[str, tuple[bytes, str]]] = {}
 
 
@@ -56,7 +55,11 @@ _PENDENTES: dict[str, dict[str, tuple[bytes, str]]] = {}
 class Reply:
     text: str
     buttons: list[str] | list[list[str]] | None = None
-    supervisor_text: str | None = None
+    pdf_bytes: bytes | None = None
+    pdf_filename: str | None = None
+    supervisor_pdf_bytes: bytes | None = None
+    supervisor_pdf_filename: str | None = None
+    supervisor_caption: str | None = None
 
 
 # ---------- mensagens ----------
@@ -233,7 +236,6 @@ def _registro_final(data: dict) -> dict:
 
 
 def _mesclar_local(data: dict, loc: dict, ler_placa: bool = True):
-    """Mescla endereço/GPS sempre, mas só extrai dados da placa da foto correta para a ação!"""
     lat = seguranca.coordenada(loc.get("latitude"), -90, 90)
     lon = seguranca.coordenada(loc.get("longitude"), -180, 180)
     if lat is None or lon is None:
@@ -276,11 +278,6 @@ def _descartar_fotos(data: dict):
 
 
 def _ler_fotos_conforme_acao(uid: str, data: dict):
-    """Escolhe qual foto tem a placa certa:
-    - Remoção -> lê placa em 'antes' (foto 'depois' só serve de fallback p/ GPS, sem ler placa)
-    - Implantação / Substituição -> lê placa em 'depois' (foto 'antes' só serve de fallback p/ GPS, sem ler placa)
-    - Horizontal / Outro -> não lê placa, apenas GPS/orientação priorizando 'depois'
-    """
     pendentes = _PENDENTES.pop(uid, {})
     if not pendentes:
         return
@@ -291,15 +288,13 @@ def _ler_fotos_conforme_acao(uid: str, data: dict):
     if eh_placa and acao == "Remoção":
         ordem = [("antes", True), ("depois", False)]
     elif eh_placa:
-        # Implantação ou Substituição: a placa nova do serviço está no 'depois'
         ordem = [("depois", True), ("antes", False)]
     else:
         ordem = [("depois", False), ("antes", False)]
 
-    # Caso só tenha enviado 1 foto (ex: mandou só 'antes' na Implantação ou só 'depois' na Remoção)
     chaves_presentes = [etapa for etapa, _ in ordem if etapa in pendentes]
     if not chaves_presentes:
-        for k, (conteudo, mime) in pendentes.items():
+        for _, (conteudo, mime) in pendentes.items():
             _mesclar_local(data, extractor.extrair_localizacao(conteudo, mime), ler_placa=eh_placa)
         return
 
@@ -307,13 +302,10 @@ def _ler_fotos_conforme_acao(uid: str, data: dict):
         if etapa not in pendentes:
             continue
         conteudo, mime = pendentes[etapa]
-        # Se o usuário enviou apenas 1 foto no total, tentamos ler placa nela caso seja serviço vertical
         ler_placa_nesta = pode_ler_placa or (eh_placa and len(chaves_presentes) == 1)
         _mesclar_local(data, extractor.extrair_localizacao(conteudo, mime), ler_placa=ler_placa_nesta)
 
-        tem_local = bool(data.get("rua") or data.get("latitude") is not None)
-        if tem_local:
-            # Já temos endereço/GPS e já inspecionamos a foto principal da ação!
+        if data.get("rua") or data.get("latitude") is not None:
             break
 
 
@@ -339,7 +331,6 @@ def _avancar(uid: str, data: dict) -> list[Reply]:
 
 
 def _continuar_apos_local(uid: str, data: dict) -> list[Reply]:
-    """Decide o próximo passo depois que o local já foi obtido (da foto ou digitado)."""
     if data.get("tipo_sinal") == TIPO_VERTICAL:
         cat_auto = data.get("categoria_detectada")
         mod_auto = data.get("modelo_detectado")
@@ -369,7 +360,6 @@ def _continuar_apos_local(uid: str, data: dict) -> list[Reply]:
         state.save(uid, "CATEGORIA", data)
         return prefixo + [_pergunta_categoria()]
 
-    # Caso não seja placa (Horizontal / Outro): se a IA viu pintura no chão, já marca Horizontal
     if data.get("orientacao_foto") == "horizontal":
         data["tipo_sinal"] = TIPO_HORIZONTAL
         data["tipo_automatico"] = True
@@ -393,18 +383,22 @@ def _ir_para_previa_relatorio(uid: str, data: dict) -> list[Reply]:
     if not servicos_hoje:
         state.reset(uid)
         return [Reply("Nenhum serviço encontrado na data de hoje.")]
-    previa = relatorio.formatar_mensagem(
-        relatorio.consolidar(
-            servicos_hoje,
-            encarregado=data["encarregado"],
-            veiculo=data["veiculo"],
-            ajudantes=data["ajudantes"],
-            modo_envio="manual",
-        )
+
+    resumo = relatorio.consolidar(
+        servicos_hoje,
+        encarregado=data["encarregado"],
+        veiculo=data["veiculo"],
+        ajudantes=data["ajudantes"],
+        modo_envio="manual",
     )
+    pdf_bytes, pdf_nome = relatorio.gerar_pdf_relatorio(resumo)
     state.save(uid, "REL_CONFIRMA", data)
-    return [Reply(f"Confira o relatório antes de enviar ao supervisor:\n\n{previa}",
-                  [ENVIAR_RELATORIO, CANCELAR_RELATORIO])]
+    return [Reply(
+        "📄 Confira o PDF do relatório acima antes de enviar ao supervisor:",
+        buttons=[ENVIAR_RELATORIO, CANCELAR_RELATORIO],
+        pdf_bytes=pdf_bytes,
+        pdf_filename=pdf_nome,
+    )]
 
 
 # ---------- relatório diário ----------
@@ -422,10 +416,11 @@ def iniciar_relatorio(user_id: int) -> list[Reply]:
     return [_pergunta_encarregado(len(servicos_hoje))]
 
 
-def fechar_relatorios_automaticos() -> list[str]:
+def fechar_relatorios_automaticos() -> list[tuple[bytes, str, str]]:
+    """Chamado às 21h: devolve [(pdf_bytes, pdf_nome, legenda), ...] para envio aos supervisores."""
     todos_hoje = relatorio.listar_servicos_do_dia()
     ja_enviaram = relatorio.usuarios_com_relatorio_hoje()
-    mensagens_supervisor = []
+    pdfs_supervisor: list[tuple[bytes, str, str]] = []
 
     for uid, servicos in todos_hoje.items():
         if uid in ja_enviaram:
@@ -439,22 +434,29 @@ def fechar_relatorios_automaticos() -> list[str]:
             ajudantes="Não informado (fechamento automático 21h)",
             modo_envio="automatico_21h",
         )
-        texto = relatorio.formatar_mensagem(resumo)
+        pdf_bytes, pdf_nome = relatorio.gerar_pdf_relatorio(resumo)
+        texto_email = relatorio.formatar_mensagem(resumo)
+
         try:
             relatorio.salvar_historico_csv(resumo)
         except Exception as e:  # noqa: BLE001
             print("erro ao salvar CSV do relatório automático:", repr(e))
             continue
         try:
-            relatorio.enviar_email(resumo, texto)
+            relatorio.enviar_email(resumo, texto_email, pdf_bytes=pdf_bytes, pdf_nome=pdf_nome)
         except Exception as e:  # noqa: BLE001
             print("erro ao enviar e-mail do relatório automático:", repr(e))
 
         if state.get(uid)["step"].startswith("REL_"):
             state.reset(uid)
-        mensagens_supervisor.append(texto)
 
-    return mensagens_supervisor
+        legenda = (
+            f"📋 Relatório Diário (Automático 21h)\n"
+            f"👷 {resumo['encarregado']} | 📅 {resumo['data_referencia']}"
+        )
+        pdfs_supervisor.append((pdf_bytes, pdf_nome, legenda))
+
+    return pdfs_supervisor
 
 
 # ---------- entradas ----------
@@ -588,7 +590,9 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
             ajudantes=data["ajudantes"],
             modo_envio="manual",
         )
-        msg_final = relatorio.formatar_mensagem(resumo)
+        pdf_bytes, pdf_nome = relatorio.gerar_pdf_relatorio(resumo)
+        texto_email = relatorio.formatar_mensagem(resumo)
+
         try:
             relatorio.salvar_historico_csv(resumo)
         except PermissionError:
@@ -600,16 +604,22 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
         aviso_email = ""
         if relatorio.email_configurado():
             try:
-                relatorio.enviar_email(resumo, msg_final)
-                aviso_email = " (e por e-mail)"
+                relatorio.enviar_email(resumo, texto_email, pdf_bytes=pdf_bytes, pdf_nome=pdf_nome)
+                aviso_email = " (e enviado por e-mail)"
             except Exception as e:  # noqa: BLE001
                 print("falha ao enviar e-mail do relatório:", repr(e))
                 aviso_email = " (falha no e-mail)"
 
+        legenda_sup = (
+            f"📋 Relatório Diário de Sinalização\n"
+            f"👷 {resumo['encarregado']} | 🚚 {resumo['veiculo']} | 📅 {resumo['data_referencia']}"
+        )
         state.reset(uid)
         return [Reply(
-            f"✅ Relatório enviado com sucesso{aviso_email}!\nBom descanso!",
-            supervisor_text=msg_final,
+            f"✅ Relatório em PDF enviado com sucesso{aviso_email}!\nBom descanso!",
+            supervisor_pdf_bytes=pdf_bytes,
+            supervisor_pdf_filename=pdf_nome,
+            supervisor_caption=legenda_sup,
         )]
 
     # --- Etapas do Cadastro de Placa/Serviço ---

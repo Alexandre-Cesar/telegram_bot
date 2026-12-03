@@ -54,5 +54,8 @@ MAX_FOTO_MB = int(os.getenv("MAX_FOTO_MB", "10"))
 RELATORIO_EMAIL_DESTINO = [
     e.strip() for e in os.getenv("RELATORIO_EMAIL_DESTINO", "").split(",") if e.strip()
 ]
-# Limite bruto de anexos por e-mail em MB (18 MB brutos ≈ 24 MB em Base64, abaixo do teto de 25 MB do Gmail/Outlook)
+# Limite bruto de anexos por e-mail em MB (18 MB brutos ≈ 24 MB em Base64)
 SMTP_MAX_MB = int(os.getenv("SMTP_MAX_MB", "18"))
+
+# false = <VIA>-001/ANTES/foto.jpg (Pasta Sozinha) | true = <CODIGO>/<VIA>-001/ANTES/foto.jpg (Pasta do Código)
+ZIP_PASTA_CODIGO = os.getenv("ZIP_PASTA_CODIGO", "false").strip().lower() in {"1", "true", "sim", "yes"}
