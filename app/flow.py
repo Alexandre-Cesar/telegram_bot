@@ -17,7 +17,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import armazenamento, catalogo, config, equipe, frota,  extractor, relatorio, seguranca, state
+from . import armazenamento, catalogo, config, equipe, extractor, frota, metadados, relatorio, seguranca, state
+
 
 TIPO_HORIZONTAL = "Sinal horizontal (chão)"
 TIPO_VERTICAL = "Sinal vertical (placa)"
@@ -233,6 +234,30 @@ def _normalizar_codigo_placa(codigo) -> tuple[str | None, str | None]:
         return TRANSITO, None
     return None, None
 
+def _aplicar_metadados_nas_fotos(data: dict):
+    """Garante coordenadas (OCR ou geocoding do endereço) e grava EXIF nas fotos antes e depois."""
+    lat, lon = data.get("latitude"), data.get("longitude")
+    if lat is None or lon is None:
+        lat, lon = metadados.geocodificar_endereco(data.get("rua"), data.get("bairro"), data.get("cidade"))
+        if lat is not None and lon is not None:
+            data["latitude"], data["longitude"] = lat, lon
+
+    for etapa, info in data.get("fotos_enviadas", {}).items():
+        caminho = relatorio._resolver_caminho_foto(info.get("link", "") or info.get("id", ""))
+        if not caminho:
+            continue
+        try:
+            novo_caminho = metadados.gravar_exif_arquivo(
+                caminho=caminho,
+                latitude=lat,
+                longitude=lon,
+                data_hora_ia=data.get("data_hora_foto"),
+                registrado_em=data.get("registrado_em"),
+            )
+            info["id"] = novo_caminho.name
+            info["link"] = str(novo_caminho)
+        except Exception as e:  # noqa: BLE001
+            print(f"[EXIF] Erro ao gravar metadados na foto ({etapa}):", repr(e))
 
 def _registro_final(data: dict) -> dict:
     fotos = data.get("fotos_enviadas", {})
@@ -249,6 +274,9 @@ def _registro_final(data: dict) -> dict:
 def _mesclar_local(data: dict, loc: dict, ler_placa: bool = True):
     lat = seguranca.coordenada(loc.get("latitude"), -90, 90)
     lon = seguranca.coordenada(loc.get("longitude"), -180, 180)
+    dh = seguranca.limpar_texto(loc.get("data_hora"), 40)
+    if dh and not data.get("data_hora_foto"):
+        data["data_hora_foto"] = dh
     if lat is None or lon is None:
         lat = lon = None
     for campo in ("rua", "bairro", "cidade"):
@@ -721,6 +749,7 @@ def receber_texto(user_id: int, texto: str) -> list[Reply]:
 
         if texto == CONFIRMAR:
             data["registrado_em"] = datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
+            _aplicar_metadados_nas_fotos(data)
             try:
                 armazenamento.adicionar_registro(_registro_final(data))
             except PermissionError:
