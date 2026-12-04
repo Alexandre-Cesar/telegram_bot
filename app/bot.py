@@ -75,48 +75,23 @@ async def cmd_relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 EXTENSOES_IMAGEM = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
 
-
-async def on_foto_comprimida(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Bloqueia foto enviada pela galeria normal (que apaga o EXIF/GPS) e ensina a mandar como Arquivo."""
-    if not _autorizado(update.effective_user.id):
-        return
-    await update.effective_message.reply_text(
-        "⚠️ Foto comprimida detectada (o Telegram remove o GPS/metadados assim).\n\n"
-        "Por favor, envie como ARQUIVO para manter os metadados originais:\n"
-        "📎 Toque no clipe -> 📁 Arquivo -> Galeria (ou escolha a foto original)."
-    )
-
-
-async def on_arquivo_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Mostra aviso imediato antes de baixar os MBs da foto original."""
+async def on_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Aceita foto normal (rápida) ou enviada como arquivo — o bot reconstrói o EXIF depois!"""
     user = update.effective_user
     if not _autorizado(user.id):
         return
     msg = update.effective_message
-    doc = msg.document
-    if not doc:
+
+    if msg.photo:
+        tg_file = await msg.photo[-1].get_file()
+    elif msg.document:
+        tg_file = await msg.document.get_file()
+    else:
         return
 
-    nome_arq = (doc.file_name or "").lower()
-    mime_doc = (doc.mime_type or "").lower()
-    if not (mime_doc.startswith("image/") or nome_arq.endswith(EXTENSOES_IMAGEM)):
-        await msg.reply_text("Formato não suportado. Envie o arquivo da foto em JPG, PNG ou WEBP.")
-        return
-
-    aviso = await msg.reply_text("📥 Recebendo foto original em alta resolução, aguarde...")
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_PHOTO)
-
-    try:
-        tg_file = await doc.get_file()
-        conteudo = bytes(await tg_file.download_as_bytearray())
-        nome = user.full_name or user.username or str(user.id)
-        replies = await asyncio.to_thread(flow.receber_foto, user.id, nome, conteudo)
-    finally:
-        try:
-            await aviso.delete()
-        except Exception:  # noqa: BLE001
-            pass
-
+    conteudo = bytes(await tg_file.download_as_bytearray())
+    nome = user.full_name or user.username or str(user.id)
+    replies = await asyncio.to_thread(flow.receber_foto, user.id, nome, conteudo)
     await _responder(update, context, replies)
 
 
@@ -182,8 +157,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("cancelar", cmd_cancelar))
     app.add_handler(CommandHandler("relatorio", cmd_relatorio))
-    app.add_handler(MessageHandler(filters.PHOTO, on_foto_comprimida))
-    app.add_handler(MessageHandler(filters.Document.ALL, on_arquivo_foto))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_foto))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_texto))
     print("Bot de sinalização v1.0 rodando...")
     app.run_polling()
